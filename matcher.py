@@ -10,6 +10,19 @@ UMBRAL_APROX = 74   # similitud mínima (0-100) para aceptar un nombre con error
 MARGEN = 5          # el mejor candidato debe superar al segundo por al menos esto
 
 
+# "Memo " / "Memo" pegado ("MemoTrouvaille") y "Binder Card " son OPCIONALES en el nombre del catálogo
+RE_PREFIJO_MEMO = re.compile(r"^(?:memo|Memo|MEMO)(?:\s+|(?=[A-Z]))")
+RE_PREFIJO_BINDER = re.compile(r"(?i)^binder\s*cards?\s+")
+
+
+def sin_prefijo_memo(nombre: str) -> str:
+    return RE_PREFIJO_MEMO.sub("", nombre.strip()).strip()
+
+
+def sin_prefijo_binder(nombre: str) -> str:
+    return RE_PREFIJO_BINDER.sub("", nombre.strip()).strip()
+
+
 def norm(t) -> str:
     t = unicodedata.normalize("NFKD", str(t)).encode("ascii", "ignore").decode()
     return re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
@@ -22,6 +35,7 @@ class Resultado:
     sku: str = ""
     nombre: str = ""
     nota: str = ""
+    cantidad: str = ""
 
 
 def _mejor(texto: str, opciones: dict[str, object]):
@@ -60,22 +74,23 @@ class Catalogo:
         self.alias_a_num: dict[str, set] = {}    # alias normalizado -> {num}
         self.binders: dict[str, tuple] = {}      # nombre sin "Binder Card" normalizado -> (sku, nombre)
         self.sku_sospechosos = []
+        self.sku_lower = {re.sub(r"\s+", " ", k).lower(): k for k in self.por_sku}
 
         memos: dict[str, list] = {}
         for sku, nombre in self.por_sku.items():
             m = re.fullmatch(r"M(\d{4}) (\d{3})", sku)
-            if m and nombre.startswith("Memo "):
-                memos.setdefault(m[1], []).append((m[2], nombre[5:].split()))
-            if nombre.startswith("Binder Card "):
-                self.binders[norm(nombre[12:])] = (sku, nombre)
+            if m and sin_prefijo_memo(nombre):
+                memos.setdefault(m[1], []).append((m[2], sin_prefijo_memo(nombre).split()))
+            if nombre.startswith("Binder Card ") or re.fullmatch(r"F\d{4}", sku):
+                self.binders[norm(sin_prefijo_binder(nombre))] = (sku, nombre)
                 if not re.fullmatch(r"F\d{4}", sku) and not sku.startswith("FAM"):
                     self.sku_sospechosos.append((sku, nombre))
 
         binder_alias = {}   # num -> alias del binder card
         for sku, nombre in self.por_sku.items():
             m = re.fullmatch(r"F(\d{4})", sku)
-            if m and nombre.startswith("Binder Card "):
-                binder_alias[m[1]] = nombre[12:].split()
+            if m:
+                binder_alias[m[1]] = sin_prefijo_binder(nombre).split()
 
         for num, filas in memos.items():
             listas = [p for _, p in filas]
@@ -136,7 +151,9 @@ class Catalogo:
         return h
 
     # ---------- procesar ----------
-    def procesar(self, items: list[dict]) -> list[Resultado]:
+    def procesar(self, items: list[dict], sin_colores: str = "todos") -> list[Resultado]:
+        """sin_colores: qué hacer con un pattern sin colores ("todos" = incluirlos todos como 🟡; "revisar")."""
+        self._sin_colores = sin_colores
         out: list[Resultado] = []
         for it in items:
             tipo = (it.get("tipo") or "memo").lower()
@@ -144,6 +161,8 @@ class Catalogo:
                 out += self._binder(it)
             elif tipo.startswith("memo"):
                 out += self._memo(it)
+            elif tipo.startswith("sku"):
+                out += self._sku(it)
             elif tipo.startswith("dinoc") or tipo.startswith("3m"):
                 out += self._dinoc(it)
             else:
@@ -169,7 +188,7 @@ class Catalogo:
         sku, nombre = b
         if not re.fullmatch(r"F\d{4}", sku):
             return [Resultado(pedido, "revisar", sku, nombre, "el SKU en el catálogo parece inválido, corrígelo en el Excel")]
-        nota = f"leí '{texto}' como '{nombre[12:]}'" if estado == "corregido" else ""
+        nota = f"leí '{texto}' como '{sin_prefijo_binder(nombre)}'" if estado == "corregido" else ""
         return [Resultado(pedido, estado, sku, nombre, nota)]
 
     def _memo(self, it):
@@ -199,6 +218,12 @@ class Catalogo:
                 for cod, col in sorted(pat["colores"].items()):
                     sku = f"M{num} {cod}"
                     res.append(Resultado(f"{etiqueta} (todos)", est_p, sku, self.por_sku[sku], nota_p))
+                return res
+            if getattr(self, "_sin_colores", "revisar") == "todos":
+                for cod, col in sorted(pat["colores"].items()):
+                    sku = f"M{num} {cod}"
+                    res.append(Resultado(f"{etiqueta} (sin colores)", "revisar", sku, self.por_sku[sku],
+                                         "el cliente no indicó colores: se incluyeron todos"))
                 return res
             return [Resultado(f"{etiqueta}", "revisar", nota="no se indicaron colores; ¿son todos?")]
         nombre_a_cod = {}
@@ -234,13 +259,38 @@ class Catalogo:
                 res.append(Resultado(pedido, estado, sku, self.por_sku[sku], nota_extra))
         return res
 
+    def _sku(self, it):
+        """El cliente ya dio el SKU: se verifica que exista y que el nombre coincida."""
+        dado = re.sub(r"\s+", " ", (it.get("sku") or "").strip())
+        nombre, cant = (it.get("pattern") or "").strip(), str(it.get("cantidad") or "")
+        real = self.sku_lower.get(dado.lower())
+        if real:
+            cat = self.por_sku[real]
+            estado, notas = "ok", []
+            if real in {s for s, _ in self.sku_sospechosos}:
+                estado = "revisar"
+                notas.append("el SKU en el catálogo parece inválido, corrígelo en el Excel")
+            elif nombre and fuzz.partial_ratio(norm(nombre), norm(cat)) < 70:
+                estado = "revisar"
+                notas.append(f"el SKU es '{cat}', pero el cliente escribió '{nombre}'")
+            return [Resultado(dado, estado, real, cat, "; ".join(notas), cant)]
+        if nombre:                                   # el SKU no existe: se intenta por nombre
+            r = self._otro({"pattern": nombre})[0]
+            if r.sku:
+                r.estado, r.nota, r.cantidad = "revisar", f"el SKU {dado} no existe; lo encontré por nombre", cant
+                return [r]
+        return [Resultado(f"{nombre} {dado}".strip(), "no_encontrado", nota=f"el SKU {dado} no existe en el catálogo", cantidad=cant)]
+
     def _dinoc(self, it):
         """3M DI-NOC: el cliente da el código (FW-1021) y el SKU del catálogo es M + código (MFW-1021)."""
         codigos = it.get("codigos") or ([it["pattern"]] if it.get("pattern") else [])
         validos = {norm(k[1:]): k for k in self.por_sku if re.fullmatch(r"M[A-Z]{2,3}-\d.*", k)}
+        completos = {norm(k): k for k in validos.values()}
         out = []
         for cod in codigos:
             n = norm(cod)
+            if n not in validos and n in completos:      # el cliente dio el SKU completo (MFW1021)
+                n = norm(completos[n][1:])
             if n in validos:
                 sku = validos[n]
                 out.append(Resultado(cod.upper(), "ok", sku, self.por_sku[sku]))

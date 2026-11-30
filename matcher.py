@@ -10,19 +10,6 @@ UMBRAL_APROX = 74   # similitud mínima (0-100) para aceptar un nombre con error
 MARGEN = 5          # el mejor candidato debe superar al segundo por al menos esto
 
 
-# "Memo " / "Memo" pegado ("MemoTrouvaille") y "Binder Card " son OPCIONALES en el nombre del catálogo
-RE_PREFIJO_MEMO = re.compile(r"^(?:memo|Memo|MEMO)(?:\s+|(?=[A-Z]))")
-RE_PREFIJO_BINDER = re.compile(r"(?i)^binder\s*cards?\s+")
-
-
-def sin_prefijo_memo(nombre: str) -> str:
-    return RE_PREFIJO_MEMO.sub("", nombre.strip()).strip()
-
-
-def sin_prefijo_binder(nombre: str) -> str:
-    return RE_PREFIJO_BINDER.sub("", nombre.strip()).strip()
-
-
 def norm(t) -> str:
     t = unicodedata.normalize("NFKD", str(t)).encode("ascii", "ignore").decode()
     return re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
@@ -79,18 +66,18 @@ class Catalogo:
         memos: dict[str, list] = {}
         for sku, nombre in self.por_sku.items():
             m = re.fullmatch(r"M(\d{4}) (\d{3})", sku)
-            if m and sin_prefijo_memo(nombre):
-                memos.setdefault(m[1], []).append((m[2], sin_prefijo_memo(nombre).split()))
-            if nombre.startswith("Binder Card ") or re.fullmatch(r"F\d{4}", sku):
-                self.binders[norm(sin_prefijo_binder(nombre))] = (sku, nombre)
+            if m and nombre.startswith("Memo "):
+                memos.setdefault(m[1], []).append((m[2], nombre[5:].split()))
+            if nombre.startswith("Binder Card "):
+                self.binders[norm(nombre[12:])] = (sku, nombre)
                 if not re.fullmatch(r"F\d{4}", sku) and not sku.startswith("FAM"):
                     self.sku_sospechosos.append((sku, nombre))
 
         binder_alias = {}   # num -> alias del binder card
         for sku, nombre in self.por_sku.items():
             m = re.fullmatch(r"F(\d{4})", sku)
-            if m:
-                binder_alias[m[1]] = sin_prefijo_binder(nombre).split()
+            if m and nombre.startswith("Binder Card "):
+                binder_alias[m[1]] = nombre[12:].split()
 
         for num, filas in memos.items():
             listas = [p for _, p in filas]
@@ -161,6 +148,8 @@ class Catalogo:
                 out += self._binder(it)
             elif tipo.startswith("memo"):
                 out += self._memo(it)
+            elif tipo.startswith("libre"):
+                out += self._libre(it)
             elif tipo.startswith("sku"):
                 out += self._sku(it)
             elif tipo.startswith("dinoc") or tipo.startswith("3m"):
@@ -188,7 +177,7 @@ class Catalogo:
         sku, nombre = b
         if not re.fullmatch(r"F\d{4}", sku):
             return [Resultado(pedido, "revisar", sku, nombre, "el SKU en el catálogo parece inválido, corrígelo en el Excel")]
-        nota = f"leí '{texto}' como '{sin_prefijo_binder(nombre)}'" if estado == "corregido" else ""
+        nota = f"leí '{texto}' como '{nombre[12:]}'" if estado == "corregido" else ""
         return [Resultado(pedido, estado, sku, nombre, nota)]
 
     def _memo(self, it):
@@ -257,6 +246,76 @@ class Catalogo:
             for cd in cods:
                 sku = f"M{num} {cd}"
                 res.append(Resultado(pedido, estado, sku, self.por_sku[sku], nota_extra))
+        return res
+
+    # ---------- texto libre: "Gamut Cerulean", "Bixby Macro Mint", "Flow Verdigris & Inlet" ----------
+    _SEP = re.compile(r"\s*(?:&|,|;|/|\band\b|\by\b)\s*", re.I)
+
+    def _cs(self, num: str, col: str) -> int:
+        """Qué tan bien existe `col` como color del pattern `num` (100 = exacto, 0 = no existe)."""
+        nombres = [norm(v) for v in self.patrones[num]["colores"].values()]
+        n = norm(col)
+        if n in nombres:
+            return 100
+        mejor = max((fuzz.ratio(n, x) for x in nombres), default=0)
+        return int(mejor) if mejor >= UMBRAL_APROX else 0
+
+    def _mejor_corte(self, texto: str):
+        """Prueba todos los cortes 'pattern | color' y devuelve (num, puntaje_pattern, color, ambiguo, nombre_dado)."""
+        tokens = texto.split()
+        aliases = list(self.alias_a_num)
+        mejor = None
+        for k in range(len(tokens), 0, -1):
+            pat, col = " ".join(tokens[:k]), " ".join(tokens[k:])
+            n = norm(pat)
+            if n in self.alias_a_num:
+                ps, nums = 100, self.alias_a_num[n]
+            else:
+                f = process.extractOne(n, aliases, scorer=fuzz.ratio, score_cutoff=85)
+                if not f:
+                    continue
+                ps, nums = int(f[1]), self.alias_a_num[f[0]]
+            num = sorted(nums)[0]
+            if col:
+                puntaje = ps + (self._cs(num, col) if len(nums) == 1 else self._cs(num, col))
+            else:
+                puntaje = ps + 90                       # el texto es solo un pattern (sin color)
+            if mejor is None or puntaje > mejor[0]:
+                mejor = (puntaje, num, ps, col, len(nums) > 1, pat)
+        return None if mejor is None else mejor[1:]
+
+    def _libre(self, it):
+        texto = re.sub(r"(?i)\bcolou?rs?\b\s*:?", " ", it.get("texto", "")).strip(" .:-")
+        if not texto:
+            return []
+        segmentos = [s.strip() for s in self._SEP.split(texto) if s.strip()]
+        # 1) ¿la línea completa es 'pattern + color' (el color podría llevar "and" o "&")?
+        corte = self._mejor_corte(texto)
+        if corte and corte[1] == 100 and corte[2] and self._cs(corte[0], corte[2]) == 100:
+            num, ps, col, amb, dado = corte
+            colores = [col]
+        else:
+            corte = self._mejor_corte(segmentos[0]) if segmentos else None
+            if not corte:
+                tk = texto.split()
+                sug = []
+                for pref in (" ".join(tk[:2]), tk[0]):
+                    sug += [s for s in _mejor(pref, self.alias_a_num)[2] if s not in sug]
+                nota = ("¿quisiste decir " + " / ".join(s.title() for s in sug[:3]) + "?") if sug else "no reconocí el pattern"
+                return [Resultado(texto, "no_encontrado", nota=nota)]
+            num, ps, col, amb, dado = corte
+            colores = ([col] if col else []) + segmentos[1:]
+        pat = self.patrones[num]["nombre"]
+        res = self._memo({"pattern": pat, "numero_pattern": num, "tipo": "memo",
+                          "colores": [{"nombre": c, "codigo": ""} for c in colores], "todos_los_colores": False})
+        for r in res:
+            if ps < 100 and r.estado == "ok":
+                r.estado = "corregido"
+            if ps < 100:
+                r.nota = (f"leí '{dado}' como '{pat}'" + ("; " + r.nota if r.nota else ""))
+            if amb:
+                r.estado = "revisar"
+                r.nota = (r.nota + "; " if r.nota else "") + "hay varios patterns con ese nombre, revisa cuál es"
         return res
 
     def _sku(self, it):

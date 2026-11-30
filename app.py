@@ -1,4 +1,3 @@
-
 import os
 import re
 import json
@@ -19,6 +18,7 @@ from parser_manual import leer_manual
 
 ARCHIVO_CATALOGO = "catalogo.csv"
 MODELO = "claude-sonnet-5-5"
+VERSION = "Versión 14 · listas con sangría (Marra → colores)"
 
 st.set_page_config(
     page_title="SKU Matcher",
@@ -85,23 +85,40 @@ def secreto(nombre):
     return os.getenv(nombre)
 
 
+# Contraseña opcional (pon APP_PASSWORD en los secrets para proteger la app)
+if secreto("APP_PASSWORD"):
+    if st.sidebar.text_input("Contraseña", type="password") != secreto("APP_PASSWORD"):
+        st.info("Escribe la contraseña en la barra lateral.")
+        st.stop()
+
+
 def leer_archivo_catalogo(nombre, contenido):
     extension = nombre.lower().split(".")[-1]
 
+    # header=None: el catálogo trae SKU y nombre desde la primera fila
+    # (si trae encabezados, Catalogo los detecta y los quita).
     if extension == "csv":
         try:
             return pd.read_csv(
                 BytesIO(contenido),
+                header=None,
+                dtype=str,
                 encoding="utf-8-sig"
             )
         except UnicodeDecodeError:
             return pd.read_csv(
                 BytesIO(contenido),
+                header=None,
+                dtype=str,
                 encoding="latin-1"
             )
 
     if extension in ["xlsx", "xls"]:
-        return pd.read_excel(BytesIO(contenido))
+        return pd.read_excel(
+            BytesIO(contenido),
+            header=None,
+            dtype=str
+        )
 
     raise ValueError(
         "El catálogo debe ser un archivo CSV o Excel."
@@ -145,7 +162,11 @@ def preparar_resultados(res):
                 or obtener(r, "producto", "")
                 or "—"
             ),
-            "Cantidad": obtener(r, "cantidad", 1),
+            "Cantidad": (
+                int(str(obtener(r, "cantidad", "")).strip())
+                if str(obtener(r, "cantidad", "")).strip().isdigit()
+                else 1
+            ),
             "Estado": estado_visible,
             "Observaciones": (
                 obtener(r, "nota", "")
@@ -175,65 +196,29 @@ def lista_skus_unicos(valores):
 
 
 # =========================================================
-# PROMPT DE CLAUDE
+# PROMPT DE CLAUDE (solo se usa con API key)
 # =========================================================
 
-PROMPT = """
-Eres un asistente especializado en interpretar pedidos de muestras
-y encontrar productos dentro de un catálogo de SKUs.
+PROMPT = """Lees pedidos de clientes (texto o capturas de pantalla) de una distribuidora de muestras de tela
+y los conviertes en JSON. Responde SOLO con JSON válido, sin texto extra ni ```.
 
-Tu tarea es convertir el pedido del cliente en una lista de elementos
-estructurados en formato JSON.
+Formato:
+{"items":[{"tipo":"memo|binder|dinoc|sku|otro","pattern":"nombre del pattern","numero_pattern":"4 dígitos si aparece",
+"todos_los_colores":false,"colores":[{"nombre":"","codigo":""}],"codigos":[],"sku":"","cantidad":""}]}
 
-Identifica, cuando sea posible:
-
-- memo
-- binder
-- dinoc
-- sku
-- otro
-- patterns
-- number_pattern
-- colors
-- codes
-- quantity
-
-REGLAS:
-
-1. Identifica cada producto solicitado por el cliente.
-2. Conserva los nombres y la escritura original de patrones y colores.
-3. Identifica números de patrón, códigos y SKUs cuando estén presentes.
-4. Si un patrón tiene varios colores, agrupa los colores bajo ese patrón.
-5. No inventes patrones, colores, códigos ni SKUs.
-6. Si la cantidad no está especificada, utiliza 1.
-7. Si el cliente menciona un producto sin suficiente información,
-   conserva la información disponible.
-8. Distingue entre memo, binder, dinoc, sku y otros productos.
-9. Si hay varios productos, devuelve un objeto por cada producto.
-
-RESPUESTA:
-
-Devuelve exclusivamente JSON válido, sin explicaciones,
-sin Markdown y sin bloques de código.
-
-La estructura debe ser:
-
-[
-  {
-    "type": "memo",
-    "patterns": [],
-    "number_pattern": [],
-    "colors": [],
-    "codes": [],
-    "sku": "",
-    "quantity": 1,
-    "original_text": ""
-  }
-]
-
-Utiliza los tipos "memo", "binder", "dinoc", "sku" u "otro"
-según corresponda.
-"""
+Reglas:
+- "tip cards", "binder cards" o "cards" => tipo "binder" (un item por pattern, sin colores).
+- Si piden colores de un pattern (por nombre y/o código) => tipo "memo" (también si dicen "memos" o "samples").
+- "3M", "DI-NOC" o códigos como FW-1021, AE-1632, ST-2171MT => tipo "dinoc", con "codigos": ["FW-1021", ...] (sin colores).
+- Si el cliente ya escribió el SKU (ej. "Binder Card Abbott (SKU: F6732)", "M3854 402") => tipo "sku", con "sku", "pattern" (el nombre que escribió) y "cantidad" si la hay.
+- Cualquier otra cosa => tipo "otro", con el texto completo en "pattern".
+- Formatos de código: "Tour 3072-103" = pattern Tour, numero_pattern 3072, color código 103.
+  "Melange 3492-803, 804" = dos colores con códigos 803 y 804. "Pool 402" = nombre Pool, código 402.
+- Si dicen "all colors", "todos los colores" o similar junto a un pattern (ej. "Alphabet-All Colors"), usa "todos_los_colores": true y "colores": [].
+- Si el cliente escribe solo "Pattern Color" sin números (ej. "Gamut Cerulean", "Bixby Macro Mint"), pon el texto tal cual en "pattern" con "colores": [] y tipo "libre".
+- Si varios patterns comparten la misma lista de colores, repite la lista completa en cada item.
+- Respeta la ortografía del cliente tal cual, incluso si parece un error. No corrijas, no traduzcas, no inventes.
+- Un item por pattern. Ignora saludos y texto que no sea pedido."""
 
 
 # =========================================================
@@ -282,14 +267,14 @@ def leer_pedido(texto, imagenes):
         "type": "text",
         "text": (
             PROMPT
-            + "\n\nPEDIDO DEL CLIENTE:\n"
-            + texto
+            + "\n\nPedido del cliente:\n"
+            + (texto or "(ver imágenes)")
         )
     })
 
     respuesta = cliente.messages.create(
         model=MODELO,
-        max_tokens=4000,
+        max_tokens=8000,
         messages=[
             {
                 "role": "user",
@@ -304,23 +289,17 @@ def leer_pedido(texto, imagenes):
         if getattr(bloque, "type", "") == "text"
     ).strip()
 
-    respuesta_texto = re.sub(
-        r"^```(?:json)?\s*|\s*```$",
-        "",
-        respuesta_texto
-    ).strip()
-
-    inicio = respuesta_texto.find("[")
-    fin = respuesta_texto.rfind("]")
+    inicio = respuesta_texto.find("{")
+    fin = respuesta_texto.rfind("}")
 
     if inicio == -1 or fin == -1:
         raise ValueError(
-            "Claude no devolvió una lista JSON válida."
+            "Claude no devolvió un JSON válido."
         )
 
     items = json.loads(
         respuesta_texto[inicio:fin + 1]
-    )
+    )["items"]
 
     if not isinstance(items, list):
         raise ValueError(
@@ -376,6 +355,8 @@ with st.sidebar:
         "SKU Matcher · Procesamiento de pedidos"
     )
 
+    st.caption(VERSION)
+
 
 # =========================================================
 # CARGAR CATÁLOGO
@@ -417,6 +398,20 @@ except Exception as e:
     )
     st.stop()
 
+with st.sidebar:
+
+    st.caption(
+        f"{len(cat.df):,} productos · "
+        f"{len(cat.patrones)} patterns con memos"
+    )
+
+    if cat.sku_sospechosos:
+        with st.expander(
+            f"⚠️ {len(cat.sku_sospechosos)} SKUs sospechosos en el catálogo"
+        ):
+            for sku_s, nombre_s in cat.sku_sospechosos:
+                st.write(f"`{sku_s}` — {nombre_s}")
+
 
 # =========================================================
 # ENTRADA DEL PEDIDO
@@ -434,8 +429,11 @@ with col_entrada:
     texto = st.text_area(
         "Escribe o pega el pedido del cliente",
         placeholder=(
-            "Ejemplo: Necesito 2 memos del patrón ABC123 "
-            "en color beige..."
+            "Ejemplos:\n"
+            "Pause 3854, Pool 402, Heat 302\n"
+            "Gamut Cerulean\n"
+            "Please send the following tip cards: Adler, Rhyme\n"
+            "FW1021"
         ),
         height=125,
         key="pedido_texto"
@@ -453,15 +451,15 @@ with col_entrada:
         )
 
     sin_colores = st.checkbox(
-        "Permitir coincidencias aunque el pedido "
-        "no especifique colores",
-        value=False
+        "Si el pedido trae un pattern sin colores, "
+        "incluir todos sus colores (se marcan para revisar)",
+        value=True
     )
 
     buscar = st.button(
         "PROCESAR PEDIDO",
         type="primary",
-        use_container_width=True
+        width="stretch"
     )
 
 
@@ -495,7 +493,7 @@ if buscar:
 
                 resultados = cat.procesar(
                     items,
-                    sin_colores=sin_colores
+                    sin_colores="todos" if sin_colores else "revisar"
                 )
 
                 # Guardar resultados en la sesión
@@ -646,7 +644,7 @@ if "sku_resultados" in st.session_state:
                 data=texto_confirmados,
                 file_name="confirmed_skus.txt",
                 mime="text/plain",
-                use_container_width=True
+                width="stretch"
             )
 
         else:
@@ -673,7 +671,7 @@ if "sku_resultados" in st.session_state:
 
     st.dataframe(
         df_resultados,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         height=280
     )
@@ -718,7 +716,7 @@ if "sku_resultados" in st.session_state:
 
         df_editado = st.data_editor(
             df_revisar,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             key="revision_editor",
             disabled=[
@@ -798,7 +796,7 @@ if "sku_resultados" in st.session_state:
                 data=texto_aprobados,
                 file_name="reviewed_approved_skus.txt",
                 mime="text/plain",
-                use_container_width=True
+                width="stretch"
             )
 
         else:
@@ -831,7 +829,7 @@ if "sku_resultados" in st.session_state:
 
         st.dataframe(
             df_no_encontrados,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             height=180
         )
@@ -902,7 +900,7 @@ if "sku_resultados" in st.session_state:
             "application/vnd.openxmlformats-officedocument."
             "spreadsheetml.sheet"
         ),
-        use_container_width=True
+        width="stretch"
     )
 
     # =====================================================
@@ -928,7 +926,7 @@ if "sku_resultados" in st.session_state:
 
     if st.button(
         "LIMPIAR Y PROCESAR NUEVO PEDIDO",
-        use_container_width=True
+        width="stretch"
     ):
 
         for key in [
@@ -953,4 +951,3 @@ else:
         "Los resultados y las listas de SKUs aparecerán "
         "aquí después de procesar el pedido."
     )
-

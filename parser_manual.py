@@ -68,7 +68,8 @@ def _linea_por_comas(linea: str) -> list[dict]:
         tok = tok.strip().strip(".;:)]…").strip()
         if not tok:
             continue
-        m = re.fullmatch(r"(.*?)\s*\b(\d{4})\b\s*(?:-\s*(.+))?", tok)
+        tok = re.sub(r"(?i)^(and|y)\s+", "", tok)                       # "and Steel" -> "Steel"
+        m = re.fullmatch(r"(.*?)\s*\b(\d{4})\b\s*(?:-\s*)?(.*)", tok)
         if m and (m[1].strip() or hay_codigos):      # "Pause 3854", "3854" o "Linnen 3921-805 Charcoal"
             it = {"tipo": "memo", "pattern": m[1].strip(), "numero_pattern": m[2], "colores": [], "todos_los_colores": False}
             if m[3]:
@@ -79,58 +80,31 @@ def _linea_por_comas(linea: str) -> list[dict]:
     return items
 
 
+def _color_hijo(texto: str, item: dict, items: list) -> None:
+    """Línea con sangría bajo un pattern: "Cocoon 7942-001" (color + número del pattern + código), "Dune 252", "AWP1: Dune"."""
+    m = re.match(r"^(.*?)\s*\b(\d{4})\b\s*-\s*(\d{3})\b\s*(.*)$", texto)
+    if m:
+        nombre = (m[1] + " " + m[4]).strip(" -–—:,.;")
+        if not item["numero_pattern"] or item["numero_pattern"] == m[2]:
+            item["numero_pattern"] = m[2]
+            item["colores"].append({"nombre": nombre, "codigo": m[3]})
+        else:                                     # otro número de pattern: se trata como pedido aparte
+            items.append({"tipo": "memo", "pattern": "", "numero_pattern": m[2], "todos_los_colores": False,
+                          "colores": [{"nombre": nombre, "codigo": m[3]}]})
+        return
+    if ":" in texto:
+        izq, der = texto.split(":", 1)
+        if der.strip() and re.fullmatch(r"(?i)#?\s*[A-Za-z]{0,6}\s?-?\d{1,3}", izq.strip()):
+            texto = der
+    if RE_TODOS.fullmatch(texto):
+        item["todos_los_colores"] = True
+    else:
+        item["colores"] += _colores(texto)
+
+
 def _limpiar(linea: str) -> str:
     linea = re.sub(r"^[\s•·▪●○◦■□*\-–—]+", "", linea.replace("\u00a0", " "))   # viñetas: • - * –
     return re.sub(r"^\d{1,2}[.)]\s+(?=\D)", "", linea).strip()               # numeración: "1. " "2) "
-
-
-# ---------- Formatos "de correo": tabla (Style / Color) y frases ("Pause 3854 in Pool, Heat and Glow") ----------
-RE_ENCABEZADO_TABLA = re.compile(
-    r"(?i)^(styles?|patterns?|estilos?|designs?|dise[nñ]os?|nombre|name)(?:\t+| {2,})(colou?rs?|colores?)\b.*$")
-RE_COLUMNAS = re.compile(r"\t+| {2,}")
-RE_EN = re.compile(r"(?i)^(.+)\s+(?:in|en)\s+(.+)$")
-RE_Y = re.compile(r"(?i)\s*(?:,\s*)?\b(?:and|y)\b\s+|\s*&\s*")
-RE_ESPECIAL = re.compile(r"(?i)\b(sku|memos?|samples?|tip ?cards?|binder ?cards?|binders?|3m|di-?nocs?)\b")
-
-
-def _unir(izq: str, der: str) -> str:
-    """Une pattern y colores en el formato que ya entiende el parser."""
-    if re.search(r"\d{4}\s*-\s*\d{3}\s*$", izq):      # "Linnen 3921-805" + "Charcoal"
-        return f"{izq} {der}"
-    return f"{izq}: {der}"
-
-
-def _convertir(linea: str, en_tabla: bool) -> str:
-    if RE_ESPECIAL.search(linea) or RE_SALUDO.match(linea) or ":" in linea:
-        return linea
-    # Fila de tabla: columnas separadas por tab o 2+ espacios ("Pause 3854      Pool 402")
-    cols = [c.strip() for c in RE_COLUMNAS.split(linea) if c.strip()]
-    if len(cols) >= 2:
-        izq, der = cols[0], cols[1]
-        if en_tabla or (re.search(r"(?<!\d)\d{4}(?!\d)", izq) and re.search(r"[A-Za-z]", der)):
-            return _unir(izq, der)
-    # Frase: "Pause 3854 in Pool, Heat and Glow"
-    m = RE_EN.match(linea)
-    if m and len(m[2].split()) <= 12:
-        colores = RE_Y.sub(", ", m[2])
-        colores = re.sub(r"(,\s*)+", ", ", colores).strip(" ,.;")
-        if colores:
-            return _unir(m[1].strip(), colores)
-    return linea
-
-
-def _normalizar(lineas: list[str]) -> list[str]:
-    """Convierte los formatos de tabla y de frase al formato simple que ya entiende leer_manual."""
-    out, en_tabla = [], False
-    for linea in lineas:
-        if not linea:
-            en_tabla = False
-            out.append(linea)
-        elif RE_ENCABEZADO_TABLA.match(linea):
-            en_tabla = True                      # "Style    Color": se descarta el encabezado
-        else:
-            out.append(_convertir(linea, en_tabla))
-    return out
 
 
 def leer_manual(texto: str) -> list[dict]:
@@ -138,18 +112,31 @@ def leer_manual(texto: str) -> list[dict]:
     modo = None      # None | "binder" | "dinoc"
     lista_abierta = False   # True si el encabezado anuncia una lista de colores ("Colors:" o "Rhyme:")
     actual = None    # memo cuyo encabezado ya vimos ("Pause 3854") y cuyos colores vienen en las líneas siguientes
-    lineas = _normalizar([_limpiar(l) for l in texto.splitlines()])
+    texto = re.sub(r"\.{3,}|…", "\n", texto)             # "Steel....Gamut Cerulean" -> dos líneas
+    crudas = [l.expandtabs(4) for l in texto.splitlines()]
+    sangrias = [len(l) - len(l.lstrip()) for l in crudas]           # nivel de sangría (jerarquía de viñetas)
+    lineas = [_limpiar(l) for l in crudas]
+    padre_sang = None   # sangría del pattern "padre" cuyos colores vienen en líneas con más sangría
     for idx, linea in enumerate(lineas):
         sig = next((x for x in lineas[idx + 1:] if x), "")
+        sang = sangrias[idx]
+        sig_sang = next((sangrias[j] for j in range(idx + 1, len(lineas)) if lineas[j]), -1)
         sig_son_colores = bool(RE_TITULO_COLORES.match(sig) or ":" in sig or re.search(r"\d{3}$", sig))
         if not linea:
             if actual is not None and (actual["colores"] or actual["todos_los_colores"]):
                 actual = None  # una línea en blanco cierra el bloque (si ya tenía colores)
             continue
+        linea = re.sub(r"(?i)(\b\d{4})\s*[:,\-]?\s*colou?rs?\s*:?\s*(?=\S)", r"\1 ", linea)   # "7036 colors Cream" -> "7036 Cream"
         if RE_TITULO_COLORES.match(linea):     # "Colors:" -> anuncia la lista de colores
             if actual is not None:
                 lista_abierta = True
             continue
+        # --- Línea con más sangría bajo un pattern encabezado: es uno de sus colores
+        if padre_sang is not None and actual is not None and sang > padre_sang:
+            _color_hijo(linea, actual, items)
+            continue
+        padre_sang = None
+
         # --- El cliente ya dio el SKU: "10 piezas de Binder Card Abbott (SKU: F6732)" o "M3854 402"
         m = RE_SKU_EXPLICITO.match(linea)
         if m:
@@ -208,7 +195,8 @@ def leer_manual(texto: str) -> list[dict]:
                 actual["colores"] += _colores(der)
                 continue
         # --- Varios elementos en una línea separados por comas: "Pause 3854, Pool 402, Heat 302"
-        if (":" not in linea and re.search(r"[,;]", linea) and re.search(r"\b\d{4}\b", linea)
+        if (":" not in linea and (re.search(r"[,;]", linea) or re.search(r"\b\d{4}\b\s+[A-Za-z]", linea))
+                and re.search(r"\b\d{4}\b", linea)
                 and (modo != "binder" or re.search(r"(?<!\d)\d{3}(?!\d)", linea))):
             nuevos = _linea_por_comas(linea)
             if nuevos:
@@ -221,6 +209,17 @@ def leer_manual(texto: str) -> list[dict]:
             actual = {"tipo": "memo", "pattern": "", "numero_pattern": linea[:4], "colores": [], "todos_los_colores": False}
             items.append(actual)
             lista_abierta = True
+            continue
+        # --- Pattern "padre": la(s) línea(s) siguiente(s) tienen más sangría (sus colores)
+        if sig_sang > sang and not RE_SKU_EXPLICITO.match(linea):
+            nombre = re.sub(r"\s*:\s*$", "", linea)
+            n = re.search(r"\b(\d{4})\b", nombre)
+            if n:
+                nombre = (nombre[: n.start()] + nombre[n.end():]).strip(" -–—:")
+            actual = {"tipo": "memo", "pattern": nombre.strip(), "numero_pattern": n[1] if n else "",
+                      "colores": [], "todos_los_colores": False}
+            items.append(actual)
+            modo, lista_abierta, padre_sang = None, True, sang
             continue
         # --- Encabezado de pattern sin colores: "Pause 3854" o "Rhyme:"  (los colores vienen abajo)
         m = re.fullmatch(r"([^:\d]*?[^:\d\s])\s*(\d{4})\s*:?", linea) or re.fullmatch(r"([^:\d]+?)\s*:", linea)
@@ -242,6 +241,12 @@ def leer_manual(texto: str) -> list[dict]:
         # --- Lista bajo un encabezado de binder cards
         if modo == "binder" and ":" not in linea and not re.search(r"\d{4}\s*-\s*\d{3}", linea):
             items += [_item_binder(n.strip()) for n in re.split(r"[,;]", linea) if n.strip()]
+            continue
+
+        # --- Texto libre sin números: "Gamut Cerulean", "Bixby Macro Mint", "Flow Verdigris & Inlet"
+        if not re.search(r"\d", linea) and ":" not in linea and len(linea.split()) <= 10:
+            modo, actual = None, None
+            items.append({"tipo": "libre", "texto": linea})
             continue
 
         # --- Memo: "Pause 3854: Pool 402" / "Tour 3072-103" / "Wannabe Rib: Gull, white"
